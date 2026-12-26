@@ -13,6 +13,7 @@ class PcmDownsampleProcessor extends AudioWorkletProcessor {
     this.prevSample = 0;
     this.rmsSumSq = 0;
     this.rmsCount = 0;
+    this.levelSamples = 0;
     this.directPort = null;
     this.sendToMain = true;
     this.captureEnabled = true;
@@ -57,11 +58,21 @@ class PcmDownsampleProcessor extends AudioWorkletProcessor {
     if (!this.captureEnabled) return true;
     const ratio = sampleRate / this.targetRate;
 
-    if (this.sendToMain) {
-      for (let i = 0; i < len; i++) {
-        this.rmsSumSq += channel[i] * channel[i];
+    // Keep metering even if PCM travels directly to the recognition worker.
+    for (let i = 0; i < len; i++) {
+      this.rmsSumSq += channel[i] * channel[i];
+    }
+    this.rmsCount += len;
+    if (this.directPort && !this.sendToMain) {
+      this.levelSamples += len;
+      if (this.levelSamples >= sampleRate * 0.05) {
+        this.port.postMessage({ type: "level", rms: Math.sqrt(this.rmsSumSq / this.rmsCount) });
+        this.rmsSumSq = 0;
+        this.rmsCount = 0;
+        this.levelSamples = 0;
       }
-      this.rmsCount += len;
+    } else {
+      this.levelSamples = 0;
     }
 
     if (Math.abs(ratio - 1) < 0.001) {

@@ -1,9 +1,11 @@
 // The toolbar command deliberately has no floating recorder, modal or audio output.
 export class SimpleDictation {
-  constructor(recognition, { onState = () => {}, onNotice = () => {} } = {}) {
+  constructor(recognition, { onState = () => {}, onNotice = () => {}, onVolume = () => {}, onDuration = () => {} } = {}) {
     this.recognition = recognition;
     this.onState = onState;
     this.onNotice = onNotice;
+    this.onVolume = onVolume;
+    this.onDuration = onDuration;
     this.state = "idle";
     this.pending = null;
   }
@@ -26,6 +28,12 @@ export class SimpleDictation {
     try {
       await this.recognition.start(target, language, true, {
         onError: (message) => this.onNotice(String(message)),
+        onVolume: (rms) => {
+          if (this.state === "recording" && Number.isFinite(rms)) this.onVolume(rms);
+        },
+        onDurationTick: (seconds) => {
+          if (this.state === "recording") this.onDuration(seconds);
+        },
         onStatus: (status) => {
           if (this.state === "starting") this.onState("starting", status);
         },

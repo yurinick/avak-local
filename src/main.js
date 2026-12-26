@@ -1,3 +1,4 @@
+import { DictationIndicator } from "./ui/recorder/dictation-indicator.js";
 import { SimpleDictation } from "./core/simple-dictation.js";
 import {
   MarkdownView,
@@ -120,12 +121,13 @@ export default class AvakPlugin extends Plugin {
       this.handleRemoteStopRequest(fromVault);
     });
     this.recognition.coordinator = this.coordinator;
+    this.dictationIndicator = new DictationIndicator(this.app, () => this.toggleSimpleDictation());
     this.simpleDictation = new SimpleDictation(this.recognition, {
+      onVolume: rms => this.dictationIndicator?.onVolume(rms),
+      onDuration: seconds => this.dictationIndicator?.setDuration(seconds),
       onState: (state, status) => {
-        if (state === "starting" && !status) avakNotice(this.settings.uiLanguage === "ru" ? "Подготовка диктовки…" : "Preparing dictation…", { duration: 1800 });
+        this.dictationIndicator?.setState(state, this.settings.uiLanguage);
         this.updateMobileToolbarRecordingVisual(state === "recording" || state === "stopping");
-        if (state === "recording") avakNotice(this.settings.uiLanguage === "ru" ? "Диктовка включена" : "Dictation on", { duration: 1200 });
-        if (state === "idle") avakNotice(this.settings.uiLanguage === "ru" ? "Диктовка остановлена" : "Dictation off", { duration: 1200 });
       },
       onNotice: (message) => avakNotice(message),
     });
@@ -3033,6 +3035,7 @@ export default class AvakPlugin extends Plugin {
     this.coordinator?.dispose();
     this.inlineRecorder?.close();
     await this.simpleDictation?.dispose();
+    this.dictationIndicator?.dispose();
     this.embeddedAudioManager?.dispose?.();
     this.playbackHighlighter?.clear?.();
     this.miniPlayer?.close();

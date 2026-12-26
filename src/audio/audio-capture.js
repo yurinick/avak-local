@@ -119,6 +119,10 @@ export class AudioCapture {
     this.workletNode.port.onmessage = (event) => {
       if (!this.active || this.paused) return;
       const data = event.data;
+      if (data?.type === "level") {
+        callbacks.onVolumeLevel?.(typeof data.rms === "number" ? data.rms : 0);
+        return;
+      }
       if (data && data.type === "pcm" && data.pcm instanceof Float32Array) {
         callbacks.onVolumeLevel?.(typeof data.rms === "number" ? data.rms : 0);
         callbacks.onPcmChunk?.(data.pcm);
