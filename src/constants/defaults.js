@@ -168,6 +168,7 @@ export const DEFAULT_SETTINGS = {
   directInsertMode: true,
   fileDirectInsertMode: true,
   showTranscribeInContextMenu: true,
+  showAdvancedAudioMenu: false,
   batchOutputMode: "note-and-save",
   micButtonPosition: "cursor",
   workEverywhere: true,

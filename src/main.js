@@ -1,3 +1,4 @@
+import { SimpleDictation } from "./core/simple-dictation.js";
 import {
   MarkdownView,
   Menu,
@@ -119,6 +120,15 @@ export default class AvakPlugin extends Plugin {
       this.handleRemoteStopRequest(fromVault);
     });
     this.recognition.coordinator = this.coordinator;
+    this.simpleDictation = new SimpleDictation(this.recognition, {
+      onState: (state, status) => {
+        if (state === "starting" && !status) avakNotice(this.settings.uiLanguage === "ru" ? "Подготовка диктовки…" : "Preparing dictation…", { duration: 1800 });
+        this.updateMobileToolbarRecordingVisual(state === "recording" || state === "stopping");
+        if (state === "recording") avakNotice(this.settings.uiLanguage === "ru" ? "Диктовка включена" : "Dictation on", { duration: 1200 });
+        if (state === "idle") avakNotice(this.settings.uiLanguage === "ru" ? "Диктовка остановлена" : "Dictation off", { duration: 1200 });
+      },
+      onNotice: (message) => avakNotice(message),
+    });
     this.syncRecognitionConfig();
 
     // Protocol handler for legacy clickable OneNote-style timestamps: obsidian://avak-play?t=84&file=...
@@ -392,9 +402,9 @@ export default class AvakPlugin extends Plugin {
 
     const ui = getUiText(this.settings.uiLanguage);
     this.addRibbonIcon("mic", "Avak — " + (this.settings.uiLanguage === "fa" ? "ضبط گفتار" : this.settings.uiLanguage === "ru" ? "Голосовая запись" : "Record speech"), () => {
-      this.toggleOrOpenRecorder();
+      this.toggleSimpleDictation();
     });
-    this.addRibbonIcon("file-audio", this.settings.uiLanguage === "fa" ? "Avak — تبدیل فایل صوتی و ویدیویی" : this.settings.uiLanguage === "ru" ? "Avak Local — распознать аудио/видео" : "Avak — Transcribe audio/video file", () => {
+    if (!isMobilePlatform()) this.addRibbonIcon("file-audio", this.settings.uiLanguage === "fa" ? "Avak — تبدیل فایل صوتی و ویدیویی" : this.settings.uiLanguage === "ru" ? "Avak Local — распознать аудио/видео" : "Avak — Transcribe audio/video file", () => {
       this.openFileTranscriber();
     });
 
@@ -402,11 +412,10 @@ export default class AvakPlugin extends Plugin {
       id: "open-voice-type-recorder",
       name: ui.command,
       icon: "mic",
-      editorCallback: () => this.toggleOrOpenRecorder(),
+      editorCallback: (editor, view) => this.toggleSimpleDictation(editor, view),
     });
     this.mobileToolbarCommandId =
-      avakRecCmd?.id ||
-      (this.manifest?.id ? `${this.manifest.id}:open-voice-type-recorder` : "avak:open-voice-type-recorder");
+      `${this.manifest.id}:open-voice-type-recorder`;
     this.mobileToolbarCommandName = avakRecCmd?.name || ui.command;
     this.addCommand({
       id: "transcribe-voice-type-audio-file",
@@ -527,6 +536,7 @@ export default class AvakPlugin extends Plugin {
       this.app.workspace.on("file-menu", (menu, file) => {
         if (!file) return;
         if (file.extension === "md") {
+          if (!this.settings.showAdvancedAudioMenu) return;
           if (!this.isPathAllowed(file.path)) return;
           const fa = this.settings.uiLanguage === "fa";
           menu.addItem((item) => {
@@ -587,7 +597,7 @@ export default class AvakPlugin extends Plugin {
     // Quick right-click options in editor
     this.registerEvent(
       this.app.workspace.on("editor-menu", (menu, editor) => {
-        if (!editor) return;
+        if (!editor || !this.settings.showAdvancedAudioMenu) return;
         const activeNotePath = this.app?.workspace?.getActiveFile?.()?.path || "";
         if (activeNotePath && !this.isPathAllowed(activeNotePath)) return;
         const fa = this.settings.uiLanguage === "fa";
@@ -910,7 +920,7 @@ export default class AvakPlugin extends Plugin {
     // Clean up any stale navbar buttons from earlier builds
     document.querySelectorAll(".vt-mobile-navbar-btn").forEach((el) => el.remove());
 
-    this.syncMobileToolbarButton(true);
+    this.syncMobileToolbarButton(false);
     const schedule = () => {
       if (this.mobileToolbarTimer !== null) window.clearTimeout(this.mobileToolbarTimer);
       this.mobileToolbarTimer = window.setTimeout(() => {
@@ -925,7 +935,6 @@ export default class AvakPlugin extends Plugin {
     if (typeof MutationObserver !== "undefined" && document.body) {
       this.mobileToolbarObserver = new MutationObserver(() => {
         if (this.settings?.showInMobileToolbar === false) return;
-        if (this.isAvakInNativeMobileToolbar()) return;
         const toolbar = document.querySelector(".mobile-toolbar");
         if (toolbar && !toolbar.querySelector(".vt-mobile-toolbar-btn")) {
           schedule();
@@ -1030,28 +1039,22 @@ export default class AvakPlugin extends Plugin {
     document.querySelectorAll(".vt-mobile-navbar-btn").forEach((el) => el.remove());
 
     const enabled = this.settings?.showInMobileToolbar !== false;
-    const isRec = Boolean(this.inlineRecorder?.isListening || this.recognition?.isRecording);
+    const isRec = Boolean(this.inlineRecorder?.isListening || this.recognition?.isRecording || ["recording", "stopping"].includes(this.simpleDictation?.state));
 
     if (!enabled) {
-      if (syncNativeConfig) this.syncNativeMobileToolbarOption(false);
+      // Native editor commands are managed by the user in Obsidian settings.
       this.removeMobileToolbarButtons();
       return;
     }
 
-    // 1) Primary: register Avak natively in Obsidian's Mobile Toolbar (mobileToolbarOptions)
-    let nativeHandled = this.isAvakInNativeMobileToolbar();
-    if (!nativeHandled && syncNativeConfig) {
-      nativeHandled = this.syncNativeMobileToolbarOption(true);
-    }
-
-    if (nativeHandled) {
-      // Obsidian renders the native icon inside the keyboard toolbar — remove any custom DOM duplicate
+    // Obsidian 1.16 may render the toolbar natively (outside the WebView):
+    // use its registered command via Settings > Interface > Editor toolbar.
+    // Classic DOM toolbars get a fallback only if no native command is present.
+    if (this.isAvakInNativeMobileToolbar()) {
       this.removeMobileToolbarButtons();
       this.updateMobileToolbarRecordingVisual(isRec);
       return;
     }
-
-    // 2) Fallback: inject directly into .mobile-toolbar only if native config wasn't writable
     const toolbars = document.querySelectorAll(".mobile-toolbar");
     for (const toolbar of toolbars) {
       const list =
@@ -1069,18 +1072,19 @@ export default class AvakPlugin extends Plugin {
       const fa = (this.settings?.uiLanguage || "fa") === "fa";
       const wrapper = document.createElement("div");
       wrapper.className = "mobile-toolbar-option vt-mobile-toolbar-btn";
-      wrapper.setAttribute("aria-label", fa ? "آواک — تایپ صوتی" : "Avak — Voice typing");
+      wrapper.setAttribute("aria-label", getUiText(this.settings.uiLanguage).command);
 
       const iconBtn = document.createElement("div");
       iconBtn.className = "clickable-icon mobile-toolbar-option-icon";
       setIcon(iconBtn, isRec ? "square" : "mic");
 
       wrapper.appendChild(iconBtn);
+      wrapper.addEventListener("pointerdown", (e) => e.preventDefault());
       wrapper.addEventListener("mousedown", (e) => e.preventDefault());
       wrapper.addEventListener("click", (e) => {
         e.preventDefault();
         e.stopPropagation();
-        this.toggleOrOpenRecorder();
+        this.toggleSimpleDictation();
       });
 
       if (list.firstChild) {
@@ -2116,7 +2120,7 @@ export default class AvakPlugin extends Plugin {
   }
 
   getActiveTaskKind() {
-    if (this.recognition?.isRecording || this.inlineRecorder?.isListening) return "live";
+    if (this.recognition?.isRecording || this.inlineRecorder?.isListening || ["starting", "stopping"].includes(this.simpleDictation?.state)) return "live";
     if (this.recognition?.transcribeAbort || this.fileProgressBarEl) return "file";
     return null;
   }
@@ -2251,6 +2255,36 @@ export default class AvakPlugin extends Plugin {
     if (this.inlineRecorder.open() === false) {
       this.inlineRecorder = null;
     }
+  }
+
+  async toggleSimpleDictation(editor = null, view = null) {
+    const controller = this.simpleDictation;
+    if (!controller) return;
+    if (controller.state !== "idle") {
+      return controller.toggle(null, this.settings.language);
+    }
+    const target = captureEditorTarget(this.app, { workEverywhere: false });
+    if (editor && editor !== target.editor) {
+      target.type = "editor";
+      target.editor = editor;
+      target.filePath = view?.file?.path || null;
+      target.fileName = view?.file?.basename || null;
+      target.from = editor.getCursor("from");
+      target.to = editor.getCursor("to");
+    }
+    if (!target.editor) {
+      avakNotice(this.settings.uiLanguage === "ru" ? "Поставьте курсор в заметку" : "Place the cursor in a note");
+      return;
+    }
+    if (this.getActiveTaskKind() || this.coordinator?.readRemoteLock()) {
+      avakNotice(this.settings.uiLanguage === "ru" ? "Сначала завершите другую операцию Avak" : "Finish the other Avak operation first");
+      return;
+    }
+    this.inlineRecorder?.close();
+    this.inlineRecorder = null;
+    this.syncRecognitionConfig();
+    this.recognition.uiLanguage = this.settings.uiLanguage;
+    return controller.toggle(target, this.settings.language);
   }
 
   async toggleOrOpenRecorder(options = {}) {
@@ -2998,6 +3032,7 @@ export default class AvakPlugin extends Plugin {
     this.manualNoteMediaMap?.clear();
     this.coordinator?.dispose();
     this.inlineRecorder?.close();
+    await this.simpleDictation?.dispose();
     this.embeddedAudioManager?.dispose?.();
     this.playbackHighlighter?.clear?.();
     this.miniPlayer?.close();

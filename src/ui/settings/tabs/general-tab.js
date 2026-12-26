@@ -57,7 +57,7 @@ export function renderGeneralTab(panel, t, fa) {
     .setName(fa ? "نمایش آیکون آواک در نوار ابزار بالای کیبورد موبایل (Mobile Toolbar)" : this.plugin.settings.uiLanguage === "ru" ? "Показывать микрофон на мобильной панели" : "Show Avak icon in Mobile Toolbar")
     .setDesc(fa
       ? "آیکون میکروفن آواک را به‌صورت بومی به نوار ابزار بالای کیبورد موبایل اضافه می‌کند (از بخش Mobile ← Manage toolbar options ابسیدین نیز قابل جابه‌جایی است)."
-      : this.plugin.settings.uiLanguage === "ru" ? "Добавляет микрофон на панель над клавиатурой. Порядок кнопок меняется в настройках Obsidian." : "Natively adds Avak's mic icon to Obsidian's Mobile Toolbar above the keyboard (can also be reordered in Settings → Mobile → Manage toolbar options).")
+      : this.plugin.settings.uiLanguage === "ru" ? "Для новой панели Obsidian 1.16: Настройки → Интерфейс → Панель редактора, добавьте команду Avak Local: Диктовка — начать / остановить и переместите её первой. Переключатель управляет дополнительной кнопкой старой панели." : "Natively adds Avak's mic icon to Obsidian's Mobile Toolbar above the keyboard (can also be reordered in Settings → Mobile → Manage toolbar options).")
     .addToggle((toggle) =>
       toggle.setValue(this.plugin.settings.showInMobileToolbar !== false).onChange(async (value) => {
         this.plugin.settings.showInMobileToolbar = value;
@@ -65,6 +65,13 @@ export function renderGeneralTab(panel, t, fa) {
         this.plugin.syncMobileToolbarButton(true);
       })
     );
+
+  new Setting(panel)
+    .setName(this.plugin.settings.uiLanguage === "ru" ? "Дополнительные команды аудио в меню заметки" : "Advanced audio commands in note menu")
+    .addToggle(toggle => toggle.setValue(Boolean(this.plugin.settings.showAdvancedAudioMenu)).onChange(async value => {
+      this.plugin.settings.showAdvancedAudioMenu = value;
+      await this.plugin.saveSettings();
+    }));
 
   new Setting(panel).setName(t.micPosition).setDesc(t.micPositionDesc).addDropdown((dropdown) =>
     dropdown

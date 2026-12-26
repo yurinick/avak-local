@@ -1,7 +1,7 @@
 {
   "id": "avak-local",
   "name": "Avak Local",
-  "version": "1.1.13",
+  "version": "1.1.14",
   "minAppVersion": "1.13.0",
   "description": "Local speech transcription with TinyASR and TinyLID. Russian, English and Lithuanian auto mode.",
   "author": "Avak contributors; local adaptation",
