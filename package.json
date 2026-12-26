@@ -1,6 +1,6 @@
 {
   "name": "obsidian-avak-local",
-  "version": "1.1.15",
+  "version": "1.1.16",
   "description": "Local offline speech recognition for Obsidian, with TinyASR / TinyLID and Russian, English, Lithuanian modes.",
   "main": "main.js",
   "scripts": {

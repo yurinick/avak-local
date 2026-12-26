@@ -1,11 +1,11 @@
-import { setIcon } from "obsidian";
-import { attachMobileKeyboardWatcher, getMobileSafeRect, isMobilePlatform } from "../../utils/platform.js";
+import { Notice, setIcon } from "obsidian";
+import { isMobilePlatform } from "../../utils/platform.js";
 import { WaveHistory, METER_BARS, METER_INTERVAL_MS } from "./dictation-meter.js";
 
 const label = {
-  ru: { starting: "Подготовка…", recording: "Запись", stopping: "Завершение…", stop: "Остановить диктовку" },
-  en: { starting: "Preparing…", recording: "Recording", stopping: "Finishing…", stop: "Stop dictation" },
-  fa: { starting: "آماده‌سازی…", recording: "ضبط", stopping: "در حال پایان…", stop: "توقف ضبط" },
+  ru: { starting: "Подготовка…", recording: "Запись", stopping: "Завершение…", stop: "Остановить диктовку", preview: "Проверка панели" },
+  en: { starting: "Preparing…", recording: "Recording", stopping: "Finishing…", stop: "Stop dictation", preview: "Panel test" },
+  fa: { starting: "آماده‌سازی…", recording: "ضبط", stopping: "در حال پایان…", stop: "توقف ضبط", preview: "آزمایش نوار" },
 };
 
 export class DictationIndicator {
@@ -15,9 +15,21 @@ export class DictationIndicator {
     this.history = new WaveHistory();
     this.state = "idle";
     this.timer = null;
-    this.watcher = null;
+    this.notice = null;
+    this.editorContent = null;
+    this.previewTimer = null;
     this.el = null;
     this.bars = [];
+  }
+
+  setEditor(editor, view) {
+    this.editorContent = view?.contentEl || editor?.cm?.dom?.closest?.(".view-content") || null;
+  }
+
+  getEditorContent() {
+    if (this.editorContent?.isConnected) return this.editorContent;
+    const active = this.app?.workspace?.activeLeaf?.view;
+    return active?.contentEl?.isConnected ? active.contentEl : null;
   }
 
   mount() {
@@ -57,27 +69,62 @@ export class DictationIndicator {
       if (this.state === "recording") this.onStop();
     });
     el.append(dot, this.status, this.wave, this.clock, this.stopBtn);
-    document.body.appendChild(el);
     this.el = el;
     if (isMobilePlatform()) {
-      el.classList.add("is-mobile-indicator");
-      this.watcher = attachMobileKeyboardWatcher(this.app, (bounds) => this.position(bounds));
-      this.position(getMobileSafeRect());
+      // The native Android keyboard can cover fixed-position WebView elements without
+      // reporting usable geometry. Insert into the actual note leaf instead.
+      el.classList.add("is-editor-indicator");
+      const content = this.getEditorContent();
+      const host = content?.parentElement;
+      if (host) {
+        host.insertBefore(el, content);
+      } else {
+        this.mountNotice();
+      }
+    } else {
+      document.body.appendChild(el);
     }
   }
 
-  position(bounds) {
-    if (!this.el || !bounds) return;
-    const height = this.el.offsetHeight || 44;
-    const top = Math.max(bounds.safeTop, bounds.safeBottom - height - 6);
-    this.el.style.top = `${top}px`;
-    this.el.style.left = `${bounds.visLeft + bounds.visW / 2}px`;
-    this.el.style.maxWidth = `${Math.max(120, bounds.visW - 16)}px`;
+  mountNotice() {
+    if (!this.el || this.notice) return;
+    this.el.classList.add("is-notice-indicator");
+    const frag = document.createDocumentFragment();
+    frag.appendChild(this.el);
+    this.notice = new Notice(frag, 0);
+  }
+
+  ensureVisible() {
+    if (!isMobilePlatform() || !this.el || this.notice) return;
+    const rect = this.el.getBoundingClientRect();
+    const vv = window.visualViewport;
+    const visibleTop = vv?.offsetTop || 0;
+    const visibleBottom = visibleTop + (vv?.height || window.innerHeight || 0);
+    // If the note leaf was removed or the layout hid the indicator, use Obsidian's
+    // own notification host. Never depend on guessed keyboard height.
+    if (!this.el.isConnected || rect.height < 12 || rect.width < 40 ||
+        rect.bottom <= visibleTop || rect.top >= visibleBottom) {
+      this.mountNotice();
+    }
+  }
+
+  preview(language = "ru") {
+    if (this.state !== "idle" && this.state !== "preview") return false;
+    this.setState("preview", language);
+    if (this.previewTimer !== null) window.clearTimeout(this.previewTimer);
+    this.previewTimer = window.setTimeout(() => {
+      if (this.state === "preview") this.dispose();
+    }, 5000);
+    return true;
   }
 
   setState(state, language = "ru") {
     if (state === "idle") { this.dispose(); return; }
     const previous = this.state;
+    if (this.previewTimer !== null && state !== "preview") {
+      window.clearTimeout(this.previewTimer);
+      this.previewTimer = null;
+    }
     this.state = state;
     this.mount();
     this.el.dataset.state = state;
@@ -87,14 +134,17 @@ export class DictationIndicator {
     this.stopBtn.title = t.stop;
     this.stopBtn.setAttribute("aria-label", t.stop);
     this.stopBtn.disabled = state !== "recording";
+    this.stopBtn.hidden = state === "preview";
+    this.ensureVisible();
     if (state === "recording" && previous !== "recording") {
       this.history.reset();
+      this.setDuration(0);
       this.render();
       let frames = 0;
       this.timer = window.setInterval(() => {
         this.render(this.history.advance());
-        // Occasional geometry refresh, without a layout scan on every audio frame.
-        if (++frames % 8 === 0 && isMobilePlatform() && this.el) this.position(getMobileSafeRect());
+        // Re-anchor if Obsidian replaces the active leaf.
+        if (++frames % 8 === 0) this.ensureVisible();
       }, METER_INTERVAL_MS);
     } else if (state !== "recording" && this.timer !== null) {
       window.clearInterval(this.timer);
@@ -115,8 +165,10 @@ export class DictationIndicator {
     this.state = "idle";
     if (this.timer !== null) window.clearInterval(this.timer);
     this.timer = null;
-    this.watcher?.dispose();
-    this.watcher = null;
+    if (this.previewTimer !== null) window.clearTimeout(this.previewTimer);
+    this.previewTimer = null;
+    this.notice?.hide();
+    this.notice = null;
     this.el?.remove();
     this.el = null;
     this.bars = [];

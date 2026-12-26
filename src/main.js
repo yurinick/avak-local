@@ -126,7 +126,12 @@ export default class AvakPlugin extends Plugin {
       onVolume: rms => this.dictationIndicator?.onVolume(rms),
       onDuration: seconds => this.dictationIndicator?.setDuration(seconds),
       onState: (state, status) => {
-        this.dictationIndicator?.setState(state, this.settings.uiLanguage);
+        try { this.dictationIndicator?.setState(state, this.settings.uiLanguage); }
+        catch (error) {
+          console.warn("Avak Local indicator:", error);
+          this.dictationIndicator?.dispose();
+          if (state === "recording") avakNotice(this.settings.uiLanguage === "ru" ? "Диктовка включена (индикатор недоступен)" : "Dictation on (indicator unavailable)");
+        }
         this.updateMobileToolbarRecordingVisual(state === "recording" || state === "stopping");
       },
       onNotice: (message) => avakNotice(message),
@@ -419,6 +424,15 @@ export default class AvakPlugin extends Plugin {
     this.mobileToolbarCommandId =
       `${this.manifest.id}:open-voice-type-recorder`;
     this.mobileToolbarCommandName = avakRecCmd?.name || ui.command;
+    this.addCommand({
+      id: "test-dictation-indicator",
+      name: this.settings.uiLanguage === "ru" ? "Проверить индикатор диктовки (без микрофона)" : "Test dictation indicator (no microphone)",
+      editorCallback: (editor, view) => {
+        if (this.simpleDictation.state !== "idle") return;
+        this.dictationIndicator.setEditor(editor, view);
+        this.dictationIndicator.preview(this.settings.uiLanguage);
+      },
+    });
     this.addCommand({
       id: "transcribe-voice-type-audio-file",
       name: this.settings.uiLanguage === "fa" ? "تبدیل فایل صوتی / ویدیویی به متن" : this.settings.uiLanguage === "ru" ? "Распознать аудио / видео" : "Transcribe audio / video file",
@@ -2286,6 +2300,8 @@ export default class AvakPlugin extends Plugin {
     this.inlineRecorder = null;
     this.syncRecognitionConfig();
     this.recognition.uiLanguage = this.settings.uiLanguage;
+    if (this.dictationIndicator?.state === "preview") this.dictationIndicator.dispose();
+    this.dictationIndicator?.setEditor(target.editor, view || resolveActiveMarkdownView(this.app));
     return controller.toggle(target, this.settings.language);
   }
 
