@@ -1,0 +1,12 @@
+import {ModelManager} from '../src/engine/model-manager.js';
+import {TINYASR_ASSETS} from '../src/constants/languages.js';
+import {readFileSync} from 'node:fs';
+import assert from 'node:assert/strict';
+const dir=process.argv[2]||'../engine-test';
+const manager=new ModelManager(),records=new Map();
+manager.getRecord=async id=>records.get(id);manager.saveRecord=async rec=>records.set(rec.id,rec);
+let requests=0;globalThis.fetch=async (url,options)=>{requests++;assert.equal(options.credentials,'omit');return new Response(readFileSync(dir+'/'+url.split('/').pop()));};
+const first=await manager.ensureAsset(TINYASR_ASSETS.lid);assert(first.byteLength>4_000_000);assert.equal(requests,1);
+globalThis.fetch=async()=>{throw Error('Network disabled');};
+const second=await manager.ensureAsset(TINYASR_ASSETS.lid);assert.equal(first.byteLength,second.byteLength);assert.equal(requests,1);
+console.log('PASS model loader decompresses and verifies checksum, then reuses cache with network disabled (storage mocked)');

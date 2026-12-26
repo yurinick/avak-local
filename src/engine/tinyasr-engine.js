@@ -1,0 +1,297 @@
+import { TARGET_SAMPLE_RATE } from "../constants/app.js";
+import { WORKER_SCRIPT } from "./tinyasr-worker.js";
+
+export function toArrayBuffer(input) {
+  if (input instanceof ArrayBuffer) return input;
+  if (ArrayBuffer.isView(input)) {
+    if (input.byteOffset === 0 && input.byteLength === input.buffer.byteLength) return input.buffer;
+    return input.buffer.slice(input.byteOffset, input.byteOffset + input.byteLength);
+  }
+  throw new Error("Expected ArrayBuffer or typed array.");
+}
+
+export class TinyAsrEngine {
+  constructor() {
+    this._state = "unloaded";
+    this.worker = null;
+    this.workerUrl = null;
+    this.listeners = new Set();
+    this.pendingResolve = null;
+    this.pendingType = null;
+    this.pendingReject = null;
+    this.pendingTimer = null;
+    this.loadedModelKey = null;
+    this.isLivePushing = false;
+    this.liveQueue = [];
+    this.liveQueuedSamples = 0;
+  }
+
+  get state() {
+    return this._state;
+  }
+
+  async load(wasmBuffer, modelBuffer, vadBuffer, modelKey = "", options = {}) {
+    if (this._state === "ready" && this.loadedModelKey === modelKey) return;
+    if (this._state === "listening") await this.forceReset();
+
+    await this.dispose();
+    this._state = "loading";
+
+    const blob = new Blob([WORKER_SCRIPT], { type: "application/javascript" });
+    this.workerUrl = URL.createObjectURL(blob);
+    this.worker = new Worker(this.workerUrl);
+
+    this.worker.onmessage = (ev) => {
+      const data = ev.data;
+      if (data.type === "loaded") {
+        this._state = "ready";
+        this.resolvePending();
+      } else if (data.type === "started") {
+        this._state = "listening";
+        this.resolvePending();
+      } else if (data.type === "stopped") {
+        if (Array.isArray(data.events) && data.events.length) {
+          for (const evItem of data.events) {
+            for (const listener of this.listeners) listener(evItem);
+          }
+        }
+        this._state = "ready";
+        this.resolvePending();
+      } else if (data.type === "push_result") {
+        // Kick off next queued push BEFORE running UI listeners so Worker never sits idle waiting on DOM/CM6
+        if (data.ack && this.pendingType !== "push") {
+          this.isLivePushing = false;
+          this.flushLiveQueue();
+        }
+        if (Array.isArray(data.events) && data.events.length) {
+          for (const evItem of data.events) {
+            for (const listener of this.listeners) listener(evItem);
+          }
+        }
+        if (data.ack && this.pendingType === "push") {
+          this.resolvePending();
+        }
+      } else if (data.type === "pushed") {
+        if (this.pendingType === "push") {
+          this.resolvePending();
+        } else {
+          this.isLivePushing = false;
+          this.flushLiveQueue();
+        }
+      } else if (data.type === "event" && data.event) {
+        for (const listener of this.listeners) listener(data.event);
+      } else if (data.type === "error") {
+        const err = new Error(data.message || "TinyASR Worker error");
+        if (this.pendingReject) {
+          this.rejectPending(err);
+        } else {
+          for (const listener of this.listeners) {
+            listener({ type: "error", text: "", errorMessage: err.message });
+          }
+        }
+      }
+    };
+
+    this.worker.onerror = (ev) => {
+      const err = new Error(ev.message || "TinyASR Worker crashed");
+      this._state = "error";
+      this.rejectPending(err);
+    };
+
+    // IndexedDB returns fresh ArrayBuffers; transfer directly without extra 33MB RAM copy
+    const wasmCopy = toArrayBuffer(wasmBuffer);
+    const modelCopy = toArrayBuffer(modelBuffer);
+    const vadCopy = toArrayBuffer(vadBuffer);
+
+    const lid = options.lid ? toArrayBuffer(options.lid) : null;
+    const extra = options.extra ? toArrayBuffer(options.extra) : null;
+    await this.sendAndWait(
+      { type: "load", wasm: wasmCopy, model: modelCopy, vad: vadCopy, lid, extra, pack: options.pack },
+      [wasmCopy, modelCopy, vadCopy, ...[lid, extra].filter(Boolean)], 90000
+    );
+    this.loadedModelKey = modelKey;
+  }
+
+  clearLiveQueue() {
+    this.liveQueue.length = 0;
+    this.liveQueuedSamples = 0;
+    this.isLivePushing = false;
+  }
+
+  async startStream(language) {
+    if (this._state !== "ready") throw new Error("TinyASR engine is not loaded.");
+    this.clearLiveQueue();
+    const langParam = language;
+    this.autoMode = ["auto", "ru-en", "en-fa"].includes(language);
+    await this.sendAndWait({ type: "start", lang: langParam });
+  }
+
+  attachDirectAudioPort(port) {
+    if (!this.worker || !port || this.autoMode) return false;
+    try {
+      this.worker.postMessage({ type: "attachAudioPort", port }, [port]);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  detachDirectAudioPort() {
+    if (!this.worker) return;
+    try {
+      this.worker.postMessage({ type: "detachAudioPort" });
+    } catch { /* ignored */ }
+  }
+
+  pushAudioChunk(pcm16kMono) {
+    if (this._state !== "listening" || !this.worker) return;
+    // Keep fallback queue capped at 1.5s so short Persian syllables are never dropped on CPU spikes
+    const MAX_QUEUED_SAMPLES = Math.floor(TARGET_SAMPLE_RATE * 1.5);
+    if (!this.autoMode && this.liveQueuedSamples + pcm16kMono.length > MAX_QUEUED_SAMPLES) {
+      while (this.liveQueue.length > 0 && this.liveQueuedSamples + pcm16kMono.length > MAX_QUEUED_SAMPLES) {
+        const dropped = this.liveQueue.shift();
+        this.liveQueuedSamples -= dropped.length;
+      }
+    }
+    this.liveQueue.push(pcm16kMono);
+    this.liveQueuedSamples += pcm16kMono.length;
+    if (!this.isLivePushing) {
+      this.flushLiveQueue();
+    }
+  }
+
+  flushLiveQueue() {
+    if (this._state !== "listening" || !this.worker || this.isLivePushing || this.liveQueue.length === 0) return;
+    let merged;
+    if (this.liveQueue.length === 1) {
+      merged = this.liveQueue.shift();
+    } else {
+      merged = new Float32Array(this.liveQueuedSamples);
+      let offset = 0;
+      for (const part of this.liveQueue) {
+        merged.set(part, offset);
+        offset += part.length;
+      }
+      this.liveQueue.length = 0;
+    }
+    this.liveQueuedSamples = 0;
+    this.isLivePushing = true;
+    this.worker.postMessage({ type: "push", pcm: merged, ack: true }, [merged.buffer]);
+  }
+
+  async pushAudioChunkAndWait(pcm16kMono, timeoutMs = 60000) {
+    if (this._state !== "listening" || !this.worker) return;
+    await this.sendAndWait(
+      { type: "push", pcm: pcm16kMono, ack: true },
+      [pcm16kMono.buffer],
+      timeoutMs
+    );
+  }
+
+  async stopStream(timeoutMs = 2500) {
+    if (this.autoMode && this.worker && this.liveQueue.length) {
+      const merged = new Float32Array(this.liveQueuedSamples);
+      let off = 0;
+      for (const chunk of this.liveQueue) { merged.set(chunk, off); off += chunk.length; }
+      this.worker.postMessage({ type: "push", pcm: merged, ack: false }, [merged.buffer]);
+    }
+    this.clearLiveQueue();
+    if (!this.worker) {
+      this._state = "unloaded";
+      return;
+    }
+    if (this._state !== "listening") return;
+    try {
+      await this.sendAndWait({ type: "stop" }, null, this.autoMode ? Math.max(timeoutMs, 60000) : timeoutMs);
+    } catch (err) {
+      for (const listener of this.listeners) listener({ type: "error", errorMessage: String(err) });
+      await this.forceReset();
+    }
+  }
+
+  async forceReset() {
+    await this.dispose();
+  }
+
+  onResult(listener) {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  async dispose() {
+    this.clearLiveQueue();
+    this.clearPendingTimer();
+    this.rejectPending(new Error("Engine disposed"));
+    if (this.worker) {
+      try {
+        this.worker.onmessage = null;
+        this.worker.onerror = null;
+        this.worker.terminate();
+      } catch { /* ignored */ }
+      this.worker = null;
+    }
+    if (this.workerUrl) {
+      try { URL.revokeObjectURL(this.workerUrl); } catch { /* ignored */ }
+      this.workerUrl = null;
+    }
+    this.listeners.clear();
+    this.loadedModelKey = null;
+    this._state = "unloaded";
+  }
+
+  clearPendingTimer() {
+    if (this.pendingTimer !== null) {
+      window.clearTimeout(this.pendingTimer);
+      this.pendingTimer = null;
+    }
+  }
+
+  sendAndWait(message, transfer, timeoutMs = 20000) {
+    return new Promise((resolve, reject) => {
+      if (!this.worker) {
+        reject(new Error("Worker is not initialized."));
+        return;
+      }
+      this.clearPendingTimer();
+      this.pendingType = message.type;
+      this.pendingResolve = resolve;
+      this.pendingReject = reject;
+
+      this.pendingTimer = window.setTimeout(() => {
+        this.pendingResolve = null;
+        this.pendingType = null;
+        this.pendingReject = null;
+        reject(new Error("TinyASR worker timed out."));
+      }, timeoutMs);
+
+      try {
+        if (transfer) this.worker.postMessage(message, transfer);
+        else this.worker.postMessage(message);
+      } catch (err) {
+        this.clearPendingTimer();
+        this.pendingResolve = null;
+        this.pendingType = null;
+        this.pendingReject = null;
+        reject(err);
+      }
+    });
+  }
+
+  resolvePending() {
+    this.clearPendingTimer();
+    const r = this.pendingResolve;
+    this.pendingResolve = null;
+    this.pendingType = null;
+    this.pendingReject = null;
+    if (r) r();
+  }
+
+  rejectPending(err) {
+    this.clearPendingTimer();
+    const r = this.pendingReject;
+    this.pendingResolve = null;
+    this.pendingType = null;
+    this.pendingReject = null;
+    if (r) r(err);
+  }
+}

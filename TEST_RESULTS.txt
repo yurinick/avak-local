@@ -1,0 +1,15 @@
+Build: npm run build PASS
+Syntax: node --check main.js PASS
+PASS en expected manual languages  characters 95
+PASS ru expected manual languages  characters 65
+PASS auto expected en languages en:94% characters 95
+PASS ru-en expected en languages en:94% characters 95
+PASS ru-en expected ru languages ru:88%,ru:16% characters 74
+PASS auto expected lt languages lt:99% characters 110
+PASS auto expected ru,en,lt languages ru:88%,ru:24%,en:95%,lt:99% characters 287
+PASS silence
+PASS lt expected manual languages  characters 110
+PASS real WASM recognition and routing
+PASS simulated worker stop ordering
+PASS mocked persistent cache with network disabled
+See README_LOCAL_RU.md for scope and limitations.
